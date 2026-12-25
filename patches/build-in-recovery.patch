@@ -1,0 +1,125 @@
+diff --git a/malum-xlate/build_nvme_image.py b/malum-xlate/build_nvme_image.py
+index 4b4bb86..d448234 100644
+--- a/malum-xlate/build_nvme_image.py
++++ b/malum-xlate/build_nvme_image.py
+@@ -21,6 +21,7 @@ import re
+ import signal
+ import subprocess
+ import sys
++import time
+ import uuid
+ from pathlib import Path
+ 
+@@ -96,6 +97,11 @@ SOFTWARE_UPDATE = {"AutomaticDownload": False, "AutomaticallyInstallMacOSUpdates
+                    "ConfigDataInstall": True, "DisableSoftwareUpdateBadging": True}
+ 
+ 
++# Set when this runs where Apple's compiler isn't (an Intel macOS Recovery): a directory with apfs_grow and
++# malum-display-keep for the Pi (arm64) and apfs_grow.x86_64 for this host, cross-compiled beforehand.
++PREBUILT = Path(os.environ["MALUM_PREBUILT"]) if os.environ.get("MALUM_PREBUILT") else None
++
++
+ def stop_once(number: int, _frame) -> None:
+     """Ctrl-C, or a closed window: the disk images are detached on the way out, and nothing interrupts that."""
+     for n in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+@@ -122,6 +128,19 @@ def attach(path: Path, *opts: str) -> list[dict]:
+     return plist("hdiutil", "attach", "-plist", "-nobrowse", *opts, str(path))["system-entities"]
+ 
+ 
++def detach(disk: str) -> None:
++    """hdiutil gives up after a timeout while a big write is still being flushed, so wait and try again."""
++    for attempt in range(8):
++        subprocess.run(["sync"], check=False)
++        force = ["-force"] if attempt >= 5 else []
++        r = subprocess.run(["hdiutil", "detach", disk, *force], capture_output=True, text=True)
++        if r.returncode == 0 or not Path(disk).exists():
++            return
++        print(f"hdiutil detach {disk}: {(r.stderr or r.stdout).strip()}; trying again", flush=True)
++        time.sleep(5)
++    sys.exit(f"hdiutil can't detach {disk}")
++
++
+ APFS_CONTAINER_HINT = "EF57347C-0000-11AA-AA11-00306543ECAC"  # synthesized container disks
+ 
+ 
+@@ -169,7 +188,10 @@ def mount(dev: str) -> Path:
+ def build_apfs_grow(out: Path, xart_out: Path) -> None:
+     """Ad-hoc signed, so malum_pack.py --extra-bins can put the CDHash in the TrustCache. The second
+     copy also claims the xART entitlement, honored because the TrustCache makes it a platform binary."""
+-    run("clang", "-arch", "arm64", "-O2", "-o", str(out), str(APFS_GROW_SRC))
++    if PREBUILT:
++        run("cp", str(PREBUILT / "apfs_grow"), str(out))
++    else:
++        run("clang", "-arch", "arm64", "-O2", "-o", str(out), str(APFS_GROW_SRC))
+     run("codesign", "-s", "-", "-f", str(out))
+     ents = out.with_suffix(".entitlements")
+     ents.write_text('<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+@@ -180,6 +202,10 @@ def build_apfs_grow(out: Path, xart_out: Path) -> None:
+ 
+ 
+ def build_display_keep(out: Path) -> None:
++    if PREBUILT:
++        run("cp", str(PREBUILT / "malum-display-keep"), str(out))
++        run("codesign", "-s", "-", "-f", str(out))
++        return
+     run("bash", str(SCRIPTS / "malum-display-keep.sh"), "--build", str(out))
+ 
+ 
+@@ -367,7 +393,7 @@ def copy_cryptex(dmg: Path, dest: Path) -> None:
+         dest.mkdir(parents=True, exist_ok=True)
+         run("ditto", mnt, str(dest))
+     finally:
+-        run("hdiutil", "detach", whole_disk(ents))
++        detach(whole_disk(ents))
+ 
+ 
+ def read_public_key(path: Path) -> str:
+@@ -456,7 +482,13 @@ def main() -> None:
+         src = apfs_partition(whole_disk(os_ents))
+         src_bytes = plist("diskutil", "info", "-plist", src)["TotalSize"]
+         part_bytes = ((src_bytes + (1 << 20) - 1) & ~((1 << 20) - 1)) + (1 << 20)  # diskutil may round down
+-        run("mkfile", "-n", args.size, str(args.out))
++        if PREBUILT:  # Recovery has no mkfile
++            units = {"b": 512, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
++            size = args.size.lower()
++            with args.out.open("xb") as f:
++                f.truncate(int(size[:-1]) * units[size[-1]] if size[-1] in units else int(size))
++        else:
++            run("mkfile", "-n", args.size, str(args.out))
+         ents = attach(args.out, "-imagekey", "diskimage-class=CRawDiskImage", "-nomount")
+         disk = whole_disk(ents)
+         run("diskutil", "partitionDisk", disk, "GPT", "APFS", "MalumTmp", f"{part_bytes}B", "Free Space", "Free", "R")
+@@ -467,8 +499,8 @@ def main() -> None:
+         subprocess.run(["dd", f"if={raw(src)}", f"of={raw(target)}", "bs=4m", "status=progress"], check=True)
+     finally:
+         if disk:
+-            run("hdiutil", "detach", disk)
+-        run("hdiutil", "detach", whole_disk(os_ents))
++            detach(disk)
++        detach(whole_disk(os_ents))
+     with args.out.open("r+b") as f:  # apfs_boot_util aborts mount-phase-1 without an iSC container
+         isc_first, isc_last = gpt.add_partition(f, ISC_BYTES, ISC_TYPE, "iSC")
+ 
+@@ -510,11 +542,11 @@ def main() -> None:
+         preboot = mount(volume_with_role(c, "Preboot"))
+         copy_cryptex(args.rootfs_dir / SYSTEMOS_DMG, preboot / "Cryptexes/OS")
+         copy_cryptex(args.rootfs_dir / APPOS_DMG, preboot / "Cryptexes/App")
+-        grouped = group_system_data(grow, system)
++        grouped = group_system_data(PREBUILT / "apfs_grow.x86_64" if PREBUILT else grow, system)
+         print(run("diskutil", "apfs", "list", cref), flush=True)
+     finally:
+         run("diskutil", "unmountDisk", "force", disk)
+-        run("hdiutil", "detach", disk)
++        detach(disk)
+     if not grouped and args.require_group:
+         sys.exit("System and Data are not volume-grouped; this image needs a single-user pass (see README)")
+ 
+@@ -532,7 +564,7 @@ def main() -> None:
+         run("diskutil", "verifyVolume", container_for_store(apfs_partition(disk))["ContainerReference"])
+         root_guid = plist("diskutil", "info", "-plist", apfs_partition(disk))["DiskUUID"]
+     finally:
+-        run("hdiutil", "detach", disk)
++        detach(disk)
+ 
+     if receipt is not None and args.boot_dir:
+         with args.out.open("rb") as f:

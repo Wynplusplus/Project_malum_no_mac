@@ -1,0 +1,14 @@
+# Downloads, Apple's files and images: never commit these.
+/ProjectMalum/
+/rootfs/
+/cache/
+/vm/*
+!/vm/Containerfile
+/tools/*
+!/tools/build_tools.py
+!/tools/malum-diet.sh
+*.img
+*.img.json
+__pycache__/
+*password*
+*.pub

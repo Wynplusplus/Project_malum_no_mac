@@ -1,0 +1,2 @@
+FROM registry.fedoraproject.org/fedora:44
+RUN dnf -y --setopt=install_weak_deps=False install qemu-system-x86-core qemu-img qemu-device-display-vmware-svga qemu-ui-vnc clang lld llvm python3 python3-cryptography python3-pillow openssl dmg2img socat gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu tar patch make git-core gzip pigz dosfstools mtools gdisk p7zip-plugins lzfse-libs --skip-unavailable && dnf clean all
